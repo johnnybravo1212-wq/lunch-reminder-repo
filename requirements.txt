@@ -1,4 +1,5 @@
-# Updated 2025-11-12 - Added DuckDuckGo image search
+ Updated 2025-11-12 - Added DuckDuckGo image search
+# Updated 2026-11-30 - LunchDrive ordering: tzdata for Europe/Prague, holidays for reminder days
 holidays
 # Flask is our web framework
 Flask==3.0.3
@@ -6,9 +7,8 @@ Flask==3.0.3
 # Used for making HTTP requests to LunchDrive and the Slack API
 requests==2.31.0
 
+# Time zone data for zoneinfo (Europe/Prague), in case the image has none
 tzdata==2026.6
-
-requests==2.34.2
 
 # Used for parsing the HTML from the LunchDrive menu page
 beautifulsoup4==4.12.3
@@ -35,6 +35,7 @@ lxml==5.2.2
 duckduckgo-search==4.4.3
 
 # Google Translate for translating Czech dish names to English
+# Keep 4.0.0rc1: 4.0.x is async-only and translator.translate() would stop working
 googletrans==4.0.0rc1
 
 # Google Gemini AI for image validation
