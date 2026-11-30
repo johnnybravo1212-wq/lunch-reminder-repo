@@ -764,33 +764,51 @@ def user_has_order(user_id, day):
         return True
     return can_order_via_bot(user_id) and day.get('owner_ordered', False)
 
-def build_my_orders_text(now):
-    """'📋 Máš objednáno' for the owner, straight from LunchDrive. None when it can't be read."""
+def orders_by_day(orders):
+    by_day = {}
+    for o in orders:
+        by_day.setdefault(o.get('lunchDate'), []).append(o)
+    return by_day
+
+def format_order_day_line(day_str, items):
+    try:
+        day_label = rr.format_day(datetime.strptime(day_str, "%Y-%m-%d").date())
+    except (TypeError, ValueError):
+        day_label = day_str
+    names = ", ".join(f"{o.get('label')}: {o.get('name')}" for o in items)
+    pay = sum(float(o.get('price_user') or 0) for o in items)
+    return f"• *{day_label}* {names} — platíš {pay:.0f} Kč"
+
+def format_orders_text(orders, title):
+    """LunchDrive order rows -> title + one line per day with what you pay."""
+    by_day = orders_by_day(orders)
+    return "\n".join([title] + [format_order_day_line(day_str, by_day[day_str]) for day_str in sorted(by_day)])
+
+def build_my_orders_blocks(now, editable_dates=None):
+    """
+    '📋 Máš objednáno' for the owner as message blocks: one line per day, with '✏️ Upravit' (that day's
+    checkboxes) on days in editable_dates (None = every day). [] when LunchDrive can't be read.
+    """
     try:
         orders = ld.get_my_orders(now.date() + timedelta(days=1), now.date() + timedelta(days=7))
     except Exception as e:
         app.logger.error(f"Could not read my LunchDrive orders: {e}")
-        return None
+        return []
     if not orders:
-        return "📋 Zatím nemáš nic objednáno."
-    return format_orders_text(orders, "📋 *Máš objednáno:*")
-
-def format_orders_text(orders, title):
-    """LunchDrive order rows -> title + one line per day with what you pay."""
-    by_day = {}
-    for o in orders:
-        by_day.setdefault(o.get('lunchDate'), []).append(o)
-    lines = [title]
+        return [{"type": "section", "text": {"type": "mrkdwn", "text": "📋 Zatím nemáš nic objednáno."}}]
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "📋 *Máš objednáno:*"}}]
+    by_day = orders_by_day(orders)
     for day_str in sorted(by_day):
-        items = by_day[day_str]
+        section = {"type": "section", "text": {"type": "mrkdwn", "text": format_order_day_line(day_str, by_day[day_str])}}
         try:
-            day_label = rr.format_day(datetime.strptime(day_str, "%Y-%m-%d").date())
+            day = datetime.strptime(day_str, "%Y-%m-%d").date()
         except (TypeError, ValueError):
-            day_label = day_str
-        names = ", ".join(f"{o.get('label')}: {o.get('name')}" for o in items)
-        pay = sum(float(o.get('price_user') or 0) for o in items)
-        lines.append(f"• *{day_label}* {names} — platíš {pay:.0f} Kč")
-    return "\n".join(lines)
+            day = None
+        if day and (editable_dates is None or day in editable_dates):
+            section["accessory"] = {"type": "button", "text": {"type": "plain_text", "text": "✏️ Upravit", "emoji": True},
+                                    "action_id": f"ld_open_day_edit_{day_str}", "value": day_str}
+        blocks.append(section)
+    return blocks
 
 def resolve_modal_choice(value, fallback_date):
     """Order-form value 'YYYY-MM-DD|lunch_id' (older menus: 'YYYY-MM-DD|dish name') -> (date, dish name, price)."""
@@ -867,9 +885,10 @@ def handle_lunchdrive_action(action_id, value, user_id, channel_id):
         app.logger.error(f"LunchDrive action {action_id} failed: {e}", exc_info=True)
         send_ephemeral_slack_message(channel_id, user_id, f"Objednávka se nepovedla: {e}")
 
-# --- '🧺 Sestavit objednávku': the owner's whole order in one form, sent to LunchDrive in one request ---
+# --- '🛒 Vybrat jídlo': one day's menu with checkboxes, the owner's changes go to LunchDrive in one request ---
 
-BASKET_GROUPS = [("food", "🍲 Polévka a hlavní jídlo"), ("snack", "🍰 Dezerty a snacky"), ("drink", "🥤 Pití")]
+BASKET_GROUPS = [("soup", "🥣 Polévka"), ("main", "🍽️ Hlavní jídlo"), ("snack", "🍫 Dezerty a snacky"), ("drink", "🥤 Pití")]
+CHECKBOXES_MAX = 10  # Slack's limit of options in one checkbox group
 
 def slack_api(method, payload):
     try:
@@ -883,35 +902,46 @@ def slack_api(method, payload):
     return data
 
 def basket_group(label):
-    """Menu label -> form group: D1-D12 desserts/snacks, N1-N12 drinks, the rest (P soup, A-D mains) food."""
+    """Menu label -> form group: P soup, D1-D12 desserts/snacks, N1-N12 drinks, the rest (A-D) mains."""
+    if label == "P":
+        return "soup"
     if label[1:].isdigit() and label[:1] == "N":
         return "drink"
     if label[1:].isdigit() and label[:1] == "D":
         return "snack"
-    return "food"
+    return "main"
 
 def basket_option(dish):
-    """'A · Vepřový steak… — 165 Kč' (Slack allows 75 characters), value = LunchDrive lunch id."""
+    """Checkbox 'A · Vepřový steak…' with the price underneath (Slack allows 75 characters each), value = lunch id."""
     head = f"{dish['label']} · " if dish.get('label') else ""
-    price = f" — {dish['price']:.0f} Kč" if dish.get('price') else ""
-    room = max(75 - len(head) - len(price), 10)
+    room = 75 - len(head)
     name = dish['name'] if len(dish['name']) <= room else dish['name'][:room - 1] + "…"
-    return {"text": {"type": "plain_text", "text": f"{head}{name}{price}"[:75]}, "value": str(dish['lunch_id'])}
+    option = {"text": {"type": "plain_text", "text": f"{head}{name}"}, "value": str(dish['lunch_id'])}
+    if dish.get('price'):
+        price = f"{dish['price']:.0f} Kč"
+        extra = dish['price'] - LUNCHDRIVE_SUBSIDY
+        if basket_group(dish.get('label', '')) == "main" and extra > 0:
+            price += f" (doplatíš {extra:.0f} Kč)"
+        option["description"] = {"type": "plain_text", "text": price}
+    return option
 
 def basket_info_view(text):
     return {"type": "modal", "title": {"type": "plain_text", "text": "Objednávka LunchDrive"},
             "close": {"type": "plain_text", "text": "Zavřít"},
             "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}
 
-def build_basket_view(now):
+def build_basket_view(now, only_day=None):
     """
-    Every dish of the coming lunch days that can still be changed, grouped per day; what is already
-    ordered is preselected. private_metadata keeps the preselected lunch ids per day, so the submit
-    knows what was added and what was removed. None when nothing can be ordered.
+    Checkboxes with every dish that can still be changed: for only_day, or all coming lunch days.
+    What is already ordered is ticked. private_metadata keeps the ticked lunch ids per day, so the
+    submit knows what was added and what was removed. None when nothing can be changed.
     """
-    days = ld.get_days(now.date() + timedelta(days=1), now.date() + timedelta(days=7), labels=[], with_deadlines=False)
+    if only_day:
+        days = ld.get_days(only_day, only_day, labels=[], with_deadlines=False)
+    else:
+        days = ld.get_days(now.date() + timedelta(days=1), now.date() + timedelta(days=7), labels=[], with_deadlines=False)
     blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text":
-        f"Předvybrané už máš objednané, odebráním to zrušíš. Všechno se pošle do LunchDrive najednou. "
+        f"Zaškrtni, co chceš. Zaškrtnuté už máš objednané, odškrtnutím to zrušíš. Pošle se do LunchDrive najednou. "
         f"Firma platí {LUNCHDRIVE_SUBSIDY:.0f} Kč na den."}]}]
     preselected = {}
     for day in days:
@@ -939,27 +969,28 @@ def build_basket_view(now):
 
         for group, label in BASKET_GROUPS:
             dishes = [x for x in changeable if basket_group(x['label']) == group]
-            if not dishes:
-                continue
-            options = [basket_option(x) for x in dishes]
-            element = {"type": "multi_static_select", "action_id": "pick", "options": options,
-                       "placeholder": {"type": "plain_text", "text": "Vyber…"}}
-            initial = [o for o, x in zip(options, dishes) if x['ordered']]
-            if initial:
-                element["initial_options"] = initial
-            blocks.append({"type": "input", "optional": True, "block_id": f"basket|{day_str}|{group}",
-                           "label": {"type": "plain_text", "text": label}, "element": element})
+            chunks = [dishes[i:i + CHECKBOXES_MAX] for i in range(0, len(dishes), CHECKBOXES_MAX)]
+            for n, chunk in enumerate(chunks, 1):
+                options = [basket_option(x) for x in chunk]
+                element = {"type": "checkboxes", "action_id": "pick", "options": options}
+                initial = [o for o, x in zip(options, chunk) if x['ordered']]
+                if initial:
+                    element["initial_options"] = initial
+                blocks.append({"type": "input", "optional": True, "block_id": f"basket|{day_str}|{group}{n}",
+                               "label": {"type": "plain_text", "text": label if n == 1 else f"{label} (další)"},
+                               "element": element})
 
     if not preselected:
         return None
+    title = f"Oběd {rr.format_day(only_day)}" if only_day else "Objednávka LunchDrive"
     return {"type": "modal", "callback_id": "ld_basket",
-            "title": {"type": "plain_text", "text": "Objednávka LunchDrive"},
+            "title": {"type": "plain_text", "text": title[:24]},
             "submit": {"type": "plain_text", "text": "Odeslat do LunchDrive"},
             "close": {"type": "plain_text", "text": "Zavřít"},
             "private_metadata": json.dumps({"days": preselected}),
             "blocks": blocks}
 
-def open_basket_modal(trigger_id, user_id, channel_id):
+def open_basket_modal(trigger_id, user_id, channel_id, only_day=None):
     if not can_order_via_bot(user_id):
         send_ephemeral_slack_message(channel_id, user_id, "Objednávat přes bota zatím umí jen majitel PepeEats. 🐸")
         return
@@ -969,7 +1000,9 @@ def open_basket_modal(trigger_id, user_id, channel_id):
         send_ephemeral_slack_message(channel_id, user_id, f"Nepodařilo se otevřít okno: `{opened.get('error')}`")
         return
     try:
-        view = build_basket_view(rr.now_prague()) or basket_info_view("Teď se nedá nic objednat (po uzávěrce, nebo ještě není menu). 🙁")
+        nothing = "Na tenhle den už nejde nic objednat ani změnit (po uzávěrce). 🙁" if only_day else \
+            "Teď se nedá nic objednat (po uzávěrce, nebo ještě není menu). 🙁"
+        view = build_basket_view(rr.now_prague(), only_day) or basket_info_view(nothing)
     except ld.LunchDriveAuthError as e:
         app.logger.error(f"LunchDrive session not accepted: {e}")
         notify_owner_cookie_expired()
@@ -1019,7 +1052,7 @@ def handle_basket_submission(payload, user_id):
         if items:
             changes[datetime.strptime(day_str, "%Y-%m-%d").date()] = items
     if not changes:
-        send_slack_message({"channel": user_id, "text": "🧺 Beze změny, v LunchDrive jsem nic neměnil."})
+        send_slack_message({"channel": user_id, "text": "🛒 Beze změny, v LunchDrive jsem nic neměnil."})
         return ("", 200)
 
     def form_error(text):
@@ -1046,12 +1079,16 @@ def handle_basket_submission(payload, user_id):
     added = sum(1 for items in changes.values() for qty in items.values() if qty)
     removed = sum(1 for items in changes.values() for qty in items.values() if not qty)
     head = f"✅ Odesláno do LunchDrive (přidáno {added}, zrušeno {removed})." if ok else f"⚠️ {msg}"
-    summary = format_orders_text(orders, "🧺 *Teď máš objednáno:*") if orders else "Na tyhle dny teď nemáš nic objednáno."
+    summary = format_orders_text(orders, "🛒 *Teď máš objednáno:*") if orders else "Na tyhle dny teď nemáš nic objednáno."
     send_slack_message({"channel": user_id, "text": f"{head}\n{summary}"})
     return ("", 200)
 
-def build_reminder_message_blocks(days, user_id=None, nudge=False):
-    """days: open lunch days the user hasn't ordered yet ({date, deadline, menu_items}), sorted by date."""
+def build_reminder_message_blocks(days, user_id=None, nudge=False, editable_dates=None):
+    """
+    days: open lunch days the user hasn't ordered yet ({date, deadline, menu_items}), sorted by date.
+    editable_dates: days the owner can still change (gets '✏️ Upravit' next to an existing order).
+    """
+    owner = can_order_via_bot(user_id)
     settings_url = f"{BASE_URL}/settings"
     days = days[:MAX_DAYS_IN_REMINDER]
 
@@ -1063,16 +1100,20 @@ def build_reminder_message_blocks(days, user_id=None, nudge=False):
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": title, "emoji": True}}]
 
     # The owner's real LunchDrive orders
-    if can_order_via_bot(user_id):
-        my_orders = build_my_orders_text(rr.now_prague())
-        if my_orders:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": my_orders}})
+    if owner:
+        blocks += build_my_orders_blocks(rr.now_prague(), editable_dates)
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": f"Firma přispívá {LUNCHDRIVE_SUBSIDY:.0f} Kč na den."}]})
 
     for day in days:
         blocks.append({"type": "divider"})
         deadline_text = f" — uzávěrka {rr.format_deadline(day['deadline'])}" if day.get('deadline') else ""
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*🗓️ {rr.format_day(day['date'])}*{deadline_text}"}})
+        day_header = {"type": "section", "text": {"type": "mrkdwn", "text": f"*🗓️ {rr.format_day(day['date'])}*{deadline_text}"}}
+        if owner:
+            # opens that day's menu with checkboxes (soup, mains, desserts, drinks), ordered in one go
+            day_str = day['date'].strftime("%Y-%m-%d")
+            day_header["accessory"] = {"type": "button", "text": {"type": "plain_text", "text": "🛒 Vybrat jídlo", "emoji": True},
+                                       "style": "primary", "action_id": f"ld_open_day_{day_str}", "value": day_str}
+        blocks.append(day_header)
 
         # Add each menu item with its image
         for item in day['menu_items']:
@@ -1094,17 +1135,6 @@ def build_reminder_message_blocks(days, user_id=None, nudge=False):
                 "type": "section",
                 "text": {"type": "mrkdwn", "text": dish_text}
             }
-
-            # Real LunchDrive order button (owner only)
-            lunch_id = item.get('lunch_id') if isinstance(item, dict) else None
-            if lunch_id and can_order_via_bot(user_id):
-                section["accessory"] = {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "🛒 Objednat", "emoji": True},
-                    "action_id": f"ld_order_{lunch_id}",
-                    "value": f"{day['date'].strftime('%Y-%m-%d')}|{lunch_id}"
-                }
-
             blocks.append(section)
 
             # Add image ONLY if URL is valid and accessible
@@ -1129,9 +1159,7 @@ def build_reminder_message_blocks(days, user_id=None, nudge=False):
         {"type": "divider"},
         {"type": "image", "image_url": random.choice(PEPE_IMAGES), "alt_text": "A wild Pepe appears"},
         {"type": "divider"},
-        {"type": "actions", "elements": ([
-            {"type": "button", "text": {"type": "plain_text", "text": "🧺 Sestavit objednávku", "emoji": True}, "style": "primary", "action_id": "ld_open_basket"},
-        ] if can_order_via_bot(user_id) else []) + [
+        {"type": "actions", "elements": [
             {"type": "button", "text": {"type": "plain_text", "text": "🍽️ Objednat v LunchDrive"}, "style": "primary", "url": "lunchdrive://open", "action_id": "open_lunchdrive_app"},
             {"type": "button", "text": {"type": "plain_text", "text": "✅ Mám objednáno"}, "action_id": "open_order_modal", "value": dates_value},
             {"type": "button", "text": {"type": "plain_text", "text": "Tyhle dny neobjednávám"}, "style": "danger", "action_id": "snooze_today", "value": last_date_value},
@@ -1269,7 +1297,8 @@ def trigger_daily_reminder():
 
         app.logger.info(f"[DEBUG] Sending {kind} reminder to {user_id} for {[rr.format_day(d['date']) for d in pending]}")
         # Build personalized message blocks for each user
-        message_blocks = build_reminder_message_blocks(pending, user_id=user_id, nudge=(kind == 'nudge'))
+        message_blocks = build_reminder_message_blocks(pending, user_id=user_id, nudge=(kind == 'nudge'),
+                                                       editable_dates={d['date'] for d in open_days})
         send_slack_message({"channel": user_id, "blocks": message_blocks, "text": "PepeEats: objednej si oběd",
                             "unfurl_links": False, "unfurl_media": False})
         users_reminded += 1
@@ -1446,8 +1475,13 @@ def slack_interactive_endpoint():
         elif action_id.startswith(("ld_order_", "ld_cancel_")):
             handle_lunchdrive_action(action_id, payload["actions"][0].get("value", ""), user_id, channel_id)
 
-        elif action_id == "ld_open_basket":
-            open_basket_modal(trigger_id, user_id, channel_id)
+        elif action_id.startswith(("ld_open_day", "ld_open_basket")):
+            # '🛒 Vybrat jídlo' / '✏️ Upravit' carry the day; without one the form shows all open days
+            try:
+                only_day = datetime.strptime(payload["actions"][0].get("value") or "", "%Y-%m-%d").date()
+            except ValueError:
+                only_day = None
+            open_basket_modal(trigger_id, user_id, channel_id, only_day)
 
         elif action_id == "check_balance":
             year, month = today.year, today.month
