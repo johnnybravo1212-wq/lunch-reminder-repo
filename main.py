@@ -1391,7 +1391,11 @@ def trigger_rating_requests():
 
 @app.route('/slack/commands', methods=['POST'])
 def slack_commands():
-    """'/obed' (any time): the owner's LunchDrive order and a button per day that opens that day's checkboxes."""
+    """
+    '/obed' (any time): a button per open day that opens that day's checkboxes (already ordered = ticked).
+    Slack waits only 3 seconds, so this reads the open days from Firestore (saved by the reminder job),
+    no LunchDrive call; the form itself loads the live menu.
+    """
     def reply(text, blocks=None):
         body = {"response_type": "ephemeral", "text": text}
         if blocks:
@@ -1401,29 +1405,19 @@ def slack_commands():
     user_id = request.form.get('user_id')
     if not can_order_via_bot(user_id):
         return reply("Objednávat přes bota zatím umí jen majitel PepeEats. 🐸")
-    now = rr.now_prague()
-    try:
-        days = ld.get_days(now.date() + timedelta(days=1), now.date() + timedelta(days=7), labels=[], with_deadlines=False)
-    except ld.LunchDriveAuthError as e:
-        app.logger.error(f"LunchDrive session not accepted: {e}")
-        notify_owner_cookie_expired()
-        return reply("🍪 LunchDrive session vypršela. Obnov LUNCHDRIVE_COOKIE a zkus to znovu.")
-    except Exception as e:
-        app.logger.error(f"/obed: could not read LunchDrive: {e}", exc_info=True)
-        return reply(f"Nepodařilo se načíst menu z LunchDrive: {e}")
-
-    open_days = [d['date'] for d in days if rr.is_lunch_day(d['date']) and any(ld.is_changeable(x) for x in d['dishes'])]
-    blocks = build_my_orders_blocks(now, editable_dates=set())  # the day buttons below do the editing
-    if open_days:
-        blocks += [
-            {"type": "section", "text": {"type": "mrkdwn", "text": "*Na který den chceš objednat nebo něco změnit?*"}},
-            {"type": "actions", "elements": [
-                {"type": "button", "text": {"type": "plain_text", "text": f"🛒 {rr.format_day(d)}", "emoji": True},
-                 "action_id": f"ld_open_day_{d:%Y-%m-%d}", "value": d.strftime("%Y-%m-%d")} for d in open_days[:25]]},
-        ]
-    else:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "Teď se nedá nic objednat ani změnit (po uzávěrce, nebo ještě není menu)."}})
-    return reply("Tvoje objednávka v LunchDrive", blocks)
+    days = get_saved_open_days(rr.now_prague())
+    if not days:
+        return reply("Teď se nedá nic objednat ani změnit (po uzávěrce, nebo ještě není menu).")
+    return reply("Na který den chceš objednat?", [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*Na který den chceš objednat nebo něco změnit?*\n"
+                                                               "_V okně uvidíš zaškrtnuté, co už máš objednané._"}},
+        {"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": f"🛒 {rr.format_day(d['date'])}", "emoji": True},
+             "action_id": f"ld_open_day_{d['date']:%Y-%m-%d}", "value": d['date'].strftime("%Y-%m-%d")} for d in days[:25]]},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": " · ".join(
+            f"{rr.format_day(d['date'])} uzávěrka {rr.format_deadline(d['deadline'])}" for d in days[:25] if d.get('deadline'))
+            or "Uzávěrky neznám."}]},
+    ])
 
 @app.route('/slack/interactive', methods=['POST'])
 def slack_interactive_endpoint():
