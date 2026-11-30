@@ -1211,7 +1211,7 @@ def verify_firebase_token(request):
 
 @app.before_request
 def verify_slack_request():
-    if request.path in ['/slack/interactive']:
+    if request.path in ['/slack/interactive', '/slack/commands']:
         verifier = SignatureVerifier(SLACK_SIGNING_SECRET)
         if not verifier.is_valid_request(request.get_data(), request.headers): abort(403)
 
@@ -1288,7 +1288,10 @@ def trigger_daily_reminder():
         # Days this user still has to decide about
         pending = [d for d in open_days if not is_user_snoozed(user_data, d['date']) and not user_has_order(user_id, d)]
         due = [d for d in pending if rr.is_due(d['deadline'], now)]
-        kind = rr.reminder_kind(settings, now, [d['deadline'] for d in due])
+        if settings.get('is_test_user'):
+            kind = 'test' if pending else None  # test mode: every run, whenever something is open (not only when due)
+        else:
+            kind = rr.reminder_kind(settings, now, [d['deadline'] for d in due])
 
         if not kind:
             app.logger.info(f"[DEBUG] Skipping {user_id}: pending={len(pending)}, due={len(due)}, freq={settings.get('notification_frequency')}")
@@ -1385,6 +1388,42 @@ def trigger_rating_requests():
 
     app.logger.info(f"Rating requests sent to {ratings_sent} users.")
     return f"Rating requests sent to {ratings_sent} users.", 200
+
+@app.route('/slack/commands', methods=['POST'])
+def slack_commands():
+    """'/obed' (any time): the owner's LunchDrive order and a button per day that opens that day's checkboxes."""
+    def reply(text, blocks=None):
+        body = {"response_type": "ephemeral", "text": text}
+        if blocks:
+            body["blocks"] = blocks
+        return jsonify(body)
+
+    user_id = request.form.get('user_id')
+    if not can_order_via_bot(user_id):
+        return reply("Objednávat přes bota zatím umí jen majitel PepeEats. 🐸")
+    now = rr.now_prague()
+    try:
+        days = ld.get_days(now.date() + timedelta(days=1), now.date() + timedelta(days=7), labels=[], with_deadlines=False)
+    except ld.LunchDriveAuthError as e:
+        app.logger.error(f"LunchDrive session not accepted: {e}")
+        notify_owner_cookie_expired()
+        return reply("🍪 LunchDrive session vypršela. Obnov LUNCHDRIVE_COOKIE a zkus to znovu.")
+    except Exception as e:
+        app.logger.error(f"/obed: could not read LunchDrive: {e}", exc_info=True)
+        return reply(f"Nepodařilo se načíst menu z LunchDrive: {e}")
+
+    open_days = [d['date'] for d in days if rr.is_lunch_day(d['date']) and any(ld.is_changeable(x) for x in d['dishes'])]
+    blocks = build_my_orders_blocks(now, editable_dates=set())  # the day buttons below do the editing
+    if open_days:
+        blocks += [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "*Na který den chceš objednat nebo něco změnit?*"}},
+            {"type": "actions", "elements": [
+                {"type": "button", "text": {"type": "plain_text", "text": f"🛒 {rr.format_day(d)}", "emoji": True},
+                 "action_id": f"ld_open_day_{d:%Y-%m-%d}", "value": d.strftime("%Y-%m-%d")} for d in open_days[:25]]},
+        ]
+    else:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "Teď se nedá nic objednat ani změnit (po uzávěrce, nebo ještě není menu)."}})
+    return reply("Tvoje objednávka v LunchDrive", blocks)
 
 @app.route('/slack/interactive', methods=['POST'])
 def slack_interactive_endpoint():
