@@ -6,6 +6,10 @@ Flask==3.0.3
 # Used for making HTTP requests to LunchDrive and the Slack API
 requests==2.31.0
 
+tzdata==2026.6
+
+requests==2.34.2
+
 # Used for parsing the HTML from the LunchDrive menu page
 beautifulsoup4==4.12.3
 
